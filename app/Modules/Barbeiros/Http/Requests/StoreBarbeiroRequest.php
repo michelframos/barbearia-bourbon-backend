@@ -3,6 +3,7 @@
 namespace App\Modules\Barbeiros\Http\Requests;
 
 use App\Modules\Core\Support\EmpresaContext;
+use App\Modules\Ponto\Support\CodigoPonto;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -13,6 +14,15 @@ class StoreBarbeiroRequest extends FormRequest
         return true;
     }
 
+    protected function prepareForValidation(): void
+    {
+        if ($this->exists('codigo_ponto')) {
+            $this->merge([
+                'codigo_ponto' => CodigoPonto::normalizar($this->input('codigo_ponto')),
+            ]);
+        }
+    }
+
     public function rules(): array
     {
         $idEmpresa = EmpresaContext::id();
@@ -21,6 +31,7 @@ class StoreBarbeiroRequest extends FormRequest
             'id_empresa' => ['sometimes', 'integer', 'exists:empresas,id'],
             'nome' => ['required', 'string', 'max:255'],
             'telefone' => ['nullable', 'string', 'max:20'],
+            'codigo_ponto' => CodigoPonto::regras(),
             'status_operacional' => [
                 'sometimes',
                 'string',

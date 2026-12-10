@@ -2,6 +2,7 @@
 
 namespace App\Modules\Trinks\Services;
 
+use App\Modules\Agendamentos\Models\AgendamentoModel;
 use App\Modules\Assistentes\Models\AssistenteModel;
 use App\Modules\Barbeiros\Models\BarbeiroModel;
 use App\Modules\Clientes\Models\ClienteModel;
@@ -15,7 +16,7 @@ class TrinksVinculoService
 {
     public function __construct(private readonly TrinksHttpClient $client) {}
 
-    public function clienteIdParaEnvio(ClienteModel $cliente): int
+    public function clienteIdParaEnvio(ClienteModel $cliente, bool $permitirCriar = true): int
     {
         if (filled($cliente->trinks_cliente_id)) {
             return (int) $cliente->trinks_cliente_id;
@@ -49,6 +50,12 @@ class TrinksVinculoService
             return (int) $porNome['id'];
         }
 
+        if (! $permitirCriar) {
+            throw new TrinksApiException(
+                'O cliente "'.$cliente->nome.'" não está vinculado à Trinks e a criação de clientes no envio está desligada.'
+            );
+        }
+
         if (strlen($digitos) < 10) {
             throw new TrinksApiException(
                 'O cliente "'.$cliente->nome.'" precisa de um telefone com DDD para ser cadastrado na Trinks.'
@@ -70,7 +77,7 @@ class TrinksVinculoService
         return $id;
     }
 
-    public function profissionalIdParaEnvio(?BarbeiroModel $barbeiro): ?int
+    public function profissionalIdParaEnvio(?BarbeiroModel $barbeiro, bool $permitirVincular = true): ?int
     {
         if ($barbeiro === null) {
             return null;
@@ -80,16 +87,28 @@ class TrinksVinculoService
             return (int) $barbeiro->trinks_profissional_id;
         }
 
+        if (! $permitirVincular) {
+            throw new TrinksApiException(
+                'O barbeiro "'.$barbeiro->nome.'" não está vinculado à Trinks e o envio de barbeiros está desligado.'
+            );
+        }
+
         $id = $this->idProfissionalPorNome($barbeiro->nome, 'profissional');
         $this->salvarId($barbeiro, 'trinks_profissional_id', $id);
 
         return $id;
     }
 
-    public function servicoIdParaEnvio(ServicoModel $servico): int
+    public function servicoIdParaEnvio(ServicoModel $servico, bool $permitirVincular = true): int
     {
         if (filled($servico->trinks_servico_id)) {
             return (int) $servico->trinks_servico_id;
+        }
+
+        if (! $permitirVincular) {
+            throw new TrinksApiException(
+                'O serviço "'.$servico->nome.'" não está vinculado à Trinks e o envio de serviços está desligado.'
+            );
         }
 
         $alvo = TrinksTexto::nome($servico->nome);
@@ -116,7 +135,7 @@ class TrinksVinculoService
         return $id;
     }
 
-    public function assistenteIdParaEnvio(?AssistenteModel $assistente): ?int
+    public function assistenteIdParaEnvio(?AssistenteModel $assistente, bool $permitirVincular = true): ?int
     {
         if ($assistente === null) {
             return null;
@@ -124,6 +143,10 @@ class TrinksVinculoService
 
         if (filled($assistente->trinks_profissional_id)) {
             return (int) $assistente->trinks_profissional_id;
+        }
+
+        if (! $permitirVincular) {
+            return null;
         }
 
         try {
@@ -137,8 +160,13 @@ class TrinksVinculoService
         return $id;
     }
 
-    public function clienteLocal(int $idEmpresa, int $trinksId, string $nome, ?string $telefone): ClienteModel
-    {
+    public function clienteLocal(
+        int $idEmpresa,
+        int $trinksId,
+        string $nome,
+        ?string $telefone,
+        bool $permitirCriar = true,
+    ): ClienteModel {
         $existente = ClienteModel::query()
             ->where('id_empresa', $idEmpresa)
             ->where('trinks_cliente_id', $trinksId)
@@ -177,6 +205,12 @@ class TrinksVinculoService
             return $porNome;
         }
 
+        if (! $permitirCriar) {
+            throw new TrinksApiException(
+                'Cliente Trinks '.$trinksId.' não encontrado localmente e a criação de clientes no recebimento está desligada.'
+            );
+        }
+
         return ClienteModel::query()->create([
             'id_empresa' => $idEmpresa,
             'nome' => $nome !== '' ? $nome : 'Cliente '.$trinksId,
@@ -186,8 +220,148 @@ class TrinksVinculoService
         ]);
     }
 
-    public function barbeiroLocal(int $idEmpresa, ?int $trinksId, ?string $nome): ?BarbeiroModel
+    /**
+     * Resolve o profissional do agendamento Trinks para barbeiro e/ou assistente local.
+     *
+     * @param  array<string, mixed>  $profissionalPayload
+     * @return array{barbeiro: ?BarbeiroModel, assistente: ?AssistenteModel}
+     */
+    public function resolverProfissionalAgendamento(
+        int $idEmpresa,
+        ?int $trinksId,
+        ?string $nome,
+        array $profissionalPayload,
+        bool $podeReceberBarbeiros,
+        bool $podeReceberAssistentes,
+    ): array {
+        if ($trinksId === null || $trinksId <= 0) {
+            return ['barbeiro' => null, 'assistente' => null];
+        }
+
+        if ($this->pareceAssistenteNaTrinks($trinksId, $profissionalPayload)) {
+            $barbeiroErrado = BarbeiroModel::query()
+                ->where('id_empresa', $idEmpresa)
+                ->where('trinks_profissional_id', $trinksId)
+                ->first();
+
+            // Já cadastrado como barbeiro por sync antiga: corrige mesmo se "receber assistentes" estiver off.
+            if ($barbeiroErrado !== null) {
+                return [
+                    'barbeiro' => null,
+                    'assistente' => $this->reclassificarBarbeiroComoAssistente($barbeiroErrado),
+                ];
+            }
+
+            return [
+                'barbeiro' => null,
+                'assistente' => $this->assistenteLocal(
+                    $idEmpresa,
+                    $trinksId,
+                    $nome,
+                    $podeReceberAssistentes,
+                ),
+            ];
+        }
+
+        return [
+            'barbeiro' => $this->barbeiroLocal($idEmpresa, $trinksId, $nome, $podeReceberBarbeiros),
+            'assistente' => null,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $profissionalPayload
+     */
+    public function pareceAssistenteNaTrinks(?int $trinksId, array $profissionalPayload = []): bool
     {
+        $remoto = $trinksId !== null && $trinksId > 0
+            ? $this->profissionalRemotoPorId($trinksId)
+            : null;
+
+        $funcao = TrinksTexto::nome((string) ($remoto['funcao'] ?? $profissionalPayload['funcao'] ?? ''));
+        $perfil = TrinksTexto::nome((string) ($remoto['perfilAcesso'] ?? $profissionalPayload['perfilAcesso'] ?? ''));
+
+        if (str_contains($funcao, 'assist') || str_contains($perfil, 'assist')) {
+            return true;
+        }
+
+        if (is_array($remoto) && array_key_exists('possuiAgenda', $remoto)) {
+            return $remoto['possuiAgenda'] === false;
+        }
+
+        if (array_key_exists('possuiAgenda', $profissionalPayload)) {
+            return (bool) $profissionalPayload['possuiAgenda'] === false;
+        }
+
+        return false;
+    }
+
+    public function reclassificarBarbeiroComoAssistente(BarbeiroModel $barbeiro): AssistenteModel
+    {
+        $idEmpresa = (int) $barbeiro->id_empresa;
+        $trinksId = filled($barbeiro->trinks_profissional_id) ? (int) $barbeiro->trinks_profissional_id : null;
+
+        $assistente = null;
+
+        if ($trinksId !== null && $trinksId > 0) {
+            $assistente = AssistenteModel::query()
+                ->where('id_empresa', $idEmpresa)
+                ->where('trinks_profissional_id', $trinksId)
+                ->first();
+        }
+
+        if ($assistente === null) {
+            $assistente = $this->unicoLocalPorNome(
+                AssistenteModel::query()->where('id_empresa', $idEmpresa)->get(),
+                $barbeiro->nome,
+                'trinks_profissional_id',
+                'assistente'
+            );
+        }
+
+        if (! $assistente instanceof AssistenteModel) {
+            $assistente = AssistenteModel::query()->create([
+                'id_empresa' => $idEmpresa,
+                'nome' => trim((string) $barbeiro->nome),
+                'telefone' => $barbeiro->telefone,
+                'status_operacional' => 'offline',
+                'status' => 'a',
+                'trinks_profissional_id' => $trinksId,
+            ]);
+        } elseif ($trinksId !== null && $trinksId > 0) {
+            $this->salvarId($assistente, 'trinks_profissional_id', $trinksId);
+        }
+
+        AgendamentoModel::withTrashed()
+            ->where('id_empresa', $idEmpresa)
+            ->where('id_barbeiro', $barbeiro->id)
+            ->get()
+            ->each(function (AgendamentoModel $agendamento) use ($assistente): void {
+                $agendamento->id_barbeiro = null;
+                if ($agendamento->id_assistente === null) {
+                    $agendamento->id_assistente = $assistente->id;
+                }
+                $agendamento->save();
+            });
+
+        DB::table('barbeiro_servico')
+            ->where('id_empresa', $idEmpresa)
+            ->where('id_barbeiro', $barbeiro->id)
+            ->delete();
+
+        if (! $barbeiro->trashed()) {
+            $barbeiro->delete();
+        }
+
+        return $assistente;
+    }
+
+    public function barbeiroLocal(
+        int $idEmpresa,
+        ?int $trinksId,
+        ?string $nome,
+        bool $permitirCriar = true,
+    ): ?BarbeiroModel {
         if ($trinksId === null || $trinksId <= 0) {
             return null;
         }
@@ -201,7 +375,7 @@ class TrinksVinculoService
             return $existente;
         }
 
-        $nomeResolvido = filled($nome) ? $nome : $this->nomeProfissionalRemoto($trinksId);
+        $nomeResolvido = trim(filled($nome) ? (string) $nome : $this->nomeProfissionalRemoto($trinksId));
 
         $porNome = $this->unicoLocalPorNome(
             BarbeiroModel::query()->where('id_empresa', $idEmpresa)->get(),
@@ -216,6 +390,10 @@ class TrinksVinculoService
             return $porNome;
         }
 
+        if (! $permitirCriar) {
+            return null;
+        }
+
         return BarbeiroModel::query()->create([
             'id_empresa' => $idEmpresa,
             'nome' => $nomeResolvido,
@@ -225,6 +403,68 @@ class TrinksVinculoService
         ]);
     }
 
+    public function assistenteLocal(
+        int $idEmpresa,
+        ?int $trinksId,
+        ?string $nome,
+        bool $permitirCriar = true,
+    ): ?AssistenteModel {
+        if ($trinksId === null || $trinksId <= 0) {
+            return null;
+        }
+
+        $existente = AssistenteModel::query()
+            ->where('id_empresa', $idEmpresa)
+            ->where('trinks_profissional_id', $trinksId)
+            ->first();
+
+        if ($existente) {
+            return $existente;
+        }
+
+        $nomeResolvido = trim(filled($nome) ? (string) $nome : $this->nomeProfissionalRemoto($trinksId));
+
+        $porNome = $this->unicoLocalPorNome(
+            AssistenteModel::query()->where('id_empresa', $idEmpresa)->get(),
+            $nomeResolvido,
+            'trinks_profissional_id',
+            'assistente'
+        );
+
+        if ($porNome instanceof AssistenteModel) {
+            $this->salvarId($porNome, 'trinks_profissional_id', $trinksId);
+
+            return $porNome;
+        }
+
+        if (! $permitirCriar) {
+            return null;
+        }
+
+        return AssistenteModel::query()->create([
+            'id_empresa' => $idEmpresa,
+            'nome' => $nomeResolvido,
+            'status_operacional' => 'offline',
+            'status' => 'a',
+            'trinks_profissional_id' => $trinksId,
+        ]);
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function profissionalRemotoPorId(int $trinksId): ?array
+    {
+        try {
+            $encontrado = collect($this->client->listarProfissionais())
+                ->first(fn (array $item) => (int) ($item['id'] ?? 0) === $trinksId);
+
+            return is_array($encontrado) ? $encontrado : null;
+        } catch (TrinksApiException) {
+            return null;
+        }
+    }
+
     public function servicoLocal(
         int $idEmpresa,
         int $trinksId,
@@ -232,6 +472,7 @@ class TrinksVinculoService
         int $duracao,
         float $preco,
         bool $atualizarPreco = false,
+        bool $permitirCriar = true,
     ): ServicoModel {
         $existente = ServicoModel::query()
             ->where('id_empresa', $idEmpresa)
@@ -267,6 +508,12 @@ class TrinksVinculoService
             $porNome->update($dados);
 
             return $porNome;
+        }
+
+        if (! $permitirCriar) {
+            throw new TrinksApiException(
+                'Serviço Trinks '.$trinksId.' não encontrado localmente e a criação de serviços no recebimento está desligada.'
+            );
         }
 
         return ServicoModel::query()->create([
@@ -372,25 +619,24 @@ class TrinksVinculoService
 
     private function nomeProfissionalRemoto(int $trinksId): string
     {
-        try {
-            $encontrado = collect($this->client->listarProfissionais())
-                ->first(fn (array $item) => (int) ($item['id'] ?? 0) === $trinksId);
+        $encontrado = $this->profissionalRemotoPorId($trinksId);
 
-            if (is_array($encontrado) && filled($encontrado['nome'] ?? null)) {
-                return (string) $encontrado['nome'];
-            }
-        } catch (TrinksApiException) {
-            // O agendamento local segue com um nome provisório.
+        if (is_array($encontrado) && filled($encontrado['nome'] ?? null)) {
+            return trim((string) $encontrado['nome']);
         }
 
         return 'Profissional '.$trinksId;
     }
 
     /**
-     * @param  Collection<int, ClienteModel|BarbeiroModel|ServicoModel>  $itens
+     * @param  Collection<int, ClienteModel|BarbeiroModel|ServicoModel|AssistenteModel>  $itens
      */
-    private function unicoLocalPorNome(Collection $itens, string $nome, string $coluna, string $rotulo): ClienteModel|BarbeiroModel|ServicoModel|null
-    {
+    private function unicoLocalPorNome(
+        Collection $itens,
+        string $nome,
+        string $coluna,
+        string $rotulo,
+    ): ClienteModel|BarbeiroModel|ServicoModel|AssistenteModel|null {
         $alvo = TrinksTexto::nome($nome);
 
         if ($alvo === '') {
@@ -410,6 +656,7 @@ class TrinksVinculoService
         return $encontrado instanceof ClienteModel
             || $encontrado instanceof BarbeiroModel
             || $encontrado instanceof ServicoModel
+            || $encontrado instanceof AssistenteModel
             ? $encontrado
             : null;
     }

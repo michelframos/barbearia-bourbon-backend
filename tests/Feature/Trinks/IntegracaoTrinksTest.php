@@ -4,12 +4,14 @@ namespace Tests\Feature\Trinks;
 
 use App\Models\User;
 use App\Modules\Agendamentos\Models\AgendamentoModel;
+use App\Modules\Assistentes\Models\AssistenteModel;
 use App\Modules\Barbeiros\Models\BarbeiroModel;
 use App\Modules\Clientes\Models\ClienteModel;
 use App\Modules\Core\Models\Empresa;
 use App\Modules\Core\Support\EmpresaContext;
 use App\Modules\Servicos\Models\ServicoModel;
 use App\Modules\Trinks\Contracts\VerifiesTrinksSnsSignature;
+use App\Modules\Trinks\Support\TrinksSyncModos;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -45,7 +47,9 @@ class IntegracaoTrinksTest extends TestCase
         $response->assertOk()
             ->assertJsonPath('data.trinks_ativo', true)
             ->assertJsonPath('data.trinks_estabelecimento_id', '1253')
-            ->assertJsonPath('data.trinks_api_key_definida', true);
+            ->assertJsonPath('data.trinks_api_key_definida', true)
+            ->assertJsonPath('data.trinks_sync_modos.agendamentos', 'ambos')
+            ->assertJsonPath('data.trinks_sync_modos.assistentes', 'enviar');
 
         $this->assertArrayNotHasKey('trinks_api_key', $response->json('data'));
         $this->assertSame('segredo-teste', Empresa::query()->find(EmpresaContext::id())->trinks_api_key);
@@ -115,6 +119,19 @@ class IntegracaoTrinksTest extends TestCase
 
         $this->assertNull($agendamento->trinks_agendamento_id);
         $this->assertSame('Profissional inativo.', $agendamento->trinks_sync_erro);
+    }
+
+    public function test_limite_429_da_trinks_devolve_mensagem_clara(): void
+    {
+        $this->ativarTrinks();
+        Http::fake(fn () => Http::response('', 429));
+
+        $this->postJson('/api/agendamentos', $this->payloadAgendamento())
+            ->assertStatus(422)
+            ->assertJsonPath(
+                'errors.trinks.0',
+                'A Trinks limitou as requisições (429). Aguarde cerca de 1 minuto e tente de novo. O plano padrão permite 60 req/min e 5.000/mês.',
+            );
     }
 
     public function test_cancelar_agendamento_vinculado_cancela_na_trinks(): void
@@ -305,12 +322,244 @@ class IntegracaoTrinksTest extends TestCase
         ]);
     }
 
-    private function ativarTrinks(): void
+    public function test_importar_com_clientes_nenhum_nao_cria_cliente_novo(): void
+    {
+        $this->ativarTrinks();
+        $hoje = now()->toDateString();
+
+        Http::fake(function (Request $request) use ($hoje) {
+            if ($request->method() === 'GET' && str_contains($request->url(), '/v1/agendamentos')) {
+                return Http::response([
+                    'page' => 1,
+                    'pageSize' => 50,
+                    'totalPages' => 1,
+                    'totalRecords' => 1,
+                    'data' => [
+                        $this->itemTrinks(5010, 3, 'Barbeiro Modo', 'Cliente Modo Novo', 'Servico Modo', $hoje.'T17:00:00', 88, 77, 66),
+                    ],
+                ]);
+            }
+
+            return Http::response(['page' => 1, 'totalPages' => 1, 'data' => []], 200);
+        });
+
+        $this->postJson('/api/agendamentos/trinks/importar', [
+            'modos' => [
+                'agendamentos' => TrinksSyncModos::MODO_RECEBER,
+                'clientes' => TrinksSyncModos::MODO_NENHUM,
+                'barbeiros' => TrinksSyncModos::MODO_AMBOS,
+                'assistentes' => TrinksSyncModos::MODO_ENVIAR,
+                'servicos' => TrinksSyncModos::MODO_AMBOS,
+            ],
+        ])->assertOk()
+            ->assertJsonPath('criados', 0);
+
+        $this->assertDatabaseMissing('clientes', [
+            'nome' => 'Cliente Modo Novo',
+        ]);
+        $this->assertDatabaseMissing('agendamentos', [
+            'trinks_agendamento_id' => 5010,
+        ]);
+    }
+
+    public function test_exportar_com_agendamentos_nenhum_nao_envia(): void
+    {
+        $this->postJson('/api/agendamentos', $this->payloadAgendamento())->assertCreated();
+        $this->ativarTrinks([
+            'agendamentos' => TrinksSyncModos::MODO_NENHUM,
+        ]);
+        Http::fake();
+
+        $this->postJson('/api/agendamentos/trinks/exportar')
+            ->assertOk()
+            ->assertJsonPath('enviados', 0)
+            ->assertJsonPath('erros', []);
+
+        Http::assertNothingSent();
+    }
+
+    public function test_webhook_ignora_quando_agendamentos_nao_recebe(): void
+    {
+        $this->ativarTrinks([
+            'agendamentos' => TrinksSyncModos::MODO_ENVIAR,
+        ]);
+        $this->ignorarAssinaturaSns();
+        Http::fake(fn () => Http::response(['page' => 1, 'totalPages' => 1, 'data' => []], 200));
+
+        $this->postJson('/api/webhooks/trinks', $this->envelopeSns(
+            'msg-bloqueado',
+            'Notification',
+            json_encode($this->eventoAgendamento(11, 90011), JSON_THROW_ON_ERROR),
+        ))->assertOk();
+
+        $this->assertDatabaseMissing('agendamentos', [
+            'trinks_agendamento_id' => 90011,
+        ]);
+    }
+
+    public function test_importar_recebe_assistente_quando_modo_permite(): void
+    {
+        $this->ativarTrinks([
+            'assistentes' => TrinksSyncModos::MODO_AMBOS,
+        ]);
+        $hoje = now()->toDateString();
+
+        Http::fake(function (Request $request) use ($hoje) {
+            if ($request->method() === 'GET' && str_contains($request->url(), '/v1/agendamentos')) {
+                $item = $this->itemTrinks(7777, 3, 'Barbeiro Com Assistente', 'Cliente Assistente', 'Servico Assistente', $hoje.'T19:00:00', 91, 92, 93);
+                $item['assistenteId'] = 55;
+                $item['assistente'] = ['id' => 55, 'nome' => 'Assistente Importada'];
+
+                return Http::response([
+                    'page' => 1,
+                    'pageSize' => 50,
+                    'totalPages' => 1,
+                    'totalRecords' => 1,
+                    'data' => [$item],
+                ]);
+            }
+
+            if (str_contains($request->url(), '/v1/profissionais')) {
+                return Http::response([
+                    'page' => 1,
+                    'totalPages' => 1,
+                    'data' => [
+                        ['id' => 91, 'nome' => 'Barbeiro Com Assistente', 'possuiAgenda' => true],
+                        ['id' => 55, 'nome' => 'Assistente Importada', 'possuiAgenda' => false],
+                    ],
+                ]);
+            }
+
+            return Http::response(['page' => 1, 'totalPages' => 1, 'data' => []], 200);
+        });
+
+        $this->postJson('/api/agendamentos/trinks/importar')->assertOk()->assertJsonPath('criados', 1);
+
+        $this->assertDatabaseHas('assistentes', [
+            'id_empresa' => EmpresaContext::id(),
+            'nome' => 'Assistente Importada',
+            'trinks_profissional_id' => 55,
+        ]);
+
+        $assistenteId = AssistenteModel::query()
+            ->where('id_empresa', EmpresaContext::id())
+            ->where('trinks_profissional_id', 55)
+            ->value('id');
+
+        $this->assertDatabaseHas('agendamentos', [
+            'trinks_agendamento_id' => 7777,
+            'id_assistente' => $assistenteId,
+        ]);
+    }
+
+    public function test_profissional_sem_agenda_na_trinks_vira_assistente_e_reclassifica_barbeiro(): void
+    {
+        $this->ativarTrinks([
+            'assistentes' => TrinksSyncModos::MODO_AMBOS,
+        ]);
+        $hoje = now()->toDateString();
+
+        BarbeiroModel::query()->create([
+            'id_empresa' => EmpresaContext::id(),
+            'nome' => 'Giovana Teste',
+            'status_operacional' => 'offline',
+            'status' => 'a',
+            'trinks_profissional_id' => 787377,
+        ]);
+
+        Http::fake(function (Request $request) use ($hoje) {
+            if ($request->method() === 'GET' && str_contains($request->url(), '/v1/agendamentos')) {
+                return Http::response([
+                    'page' => 1,
+                    'totalPages' => 1,
+                    'data' => [
+                        $this->itemTrinks(99001, 3, 'Giovana Teste', 'Cliente Assist Role', 'Servico Assist Role', $hoje.'T21:00:00', 787377, 201, 202),
+                    ],
+                ]);
+            }
+
+            if (str_contains($request->url(), '/v1/profissionais')) {
+                return Http::response([
+                    'page' => 1,
+                    'totalPages' => 1,
+                    'data' => [[
+                        'id' => 787377,
+                        'nome' => 'Giovana Teste',
+                        'possuiAgenda' => false,
+                        'funcao' => 'Assistente',
+                    ]],
+                ]);
+            }
+
+            return Http::response(['page' => 1, 'totalPages' => 1, 'data' => []], 200);
+        });
+
+        $this->postJson('/api/agendamentos/trinks/importar')->assertOk()->assertJsonPath('criados', 1);
+
+        $this->assertSoftDeleted('barbeiros', [
+            'id_empresa' => EmpresaContext::id(),
+            'trinks_profissional_id' => 787377,
+        ]);
+        $this->assertDatabaseHas('assistentes', [
+            'id_empresa' => EmpresaContext::id(),
+            'nome' => 'Giovana Teste',
+            'trinks_profissional_id' => 787377,
+        ]);
+
+        $assistenteId = AssistenteModel::query()
+            ->where('id_empresa', EmpresaContext::id())
+            ->where('trinks_profissional_id', 787377)
+            ->value('id');
+
+        $this->assertDatabaseHas('agendamentos', [
+            'trinks_agendamento_id' => 99001,
+            'id_barbeiro' => null,
+            'id_assistente' => $assistenteId,
+        ]);
+    }
+
+    public function test_override_no_body_prevalece_sobre_empresa(): void
+    {
+        $this->ativarTrinks([
+            'agendamentos' => TrinksSyncModos::MODO_NENHUM,
+        ]);
+        $hoje = now()->toDateString();
+
+        Http::fake(function (Request $request) use ($hoje) {
+            if ($request->method() === 'GET' && str_contains($request->url(), '/v1/agendamentos')) {
+                return Http::response([
+                    'page' => 1,
+                    'totalPages' => 1,
+                    'data' => [
+                        $this->itemTrinks(8888, 3, 'Override Barbeiro', 'Override Cliente', 'Override Servico', $hoje.'T20:00:00', 101, 102, 103),
+                    ],
+                ]);
+            }
+
+            return Http::response(['page' => 1, 'totalPages' => 1, 'data' => []], 200);
+        });
+
+        $this->postJson('/api/agendamentos/trinks/importar', [
+            'modos' => [
+                'agendamentos' => TrinksSyncModos::MODO_RECEBER,
+            ],
+        ])->assertOk()->assertJsonPath('criados', 1);
+
+        $this->assertDatabaseHas('agendamentos', [
+            'trinks_agendamento_id' => 8888,
+        ]);
+    }
+
+    /**
+     * @param  array<string, string>  $modos
+     */
+    private function ativarTrinks(array $modos = []): void
     {
         Empresa::query()->find(EmpresaContext::id())->update([
             'trinks_ativo' => true,
             'trinks_estabelecimento_id' => '1253',
             'trinks_api_key' => 'segredo-teste',
+            'trinks_sync_modos' => TrinksSyncModos::mesclar(null, $modos),
         ]);
     }
 

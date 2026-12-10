@@ -3,6 +3,7 @@
 namespace App\Modules\Barbeiros\Http\Requests;
 
 use App\Modules\Core\Support\EmpresaContext;
+use App\Modules\Ponto\Support\CodigoPonto;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -13,14 +14,25 @@ class UpdateBarbeiroRequest extends FormRequest
         return true;
     }
 
+    protected function prepareForValidation(): void
+    {
+        if ($this->exists('codigo_ponto')) {
+            $this->merge([
+                'codigo_ponto' => CodigoPonto::normalizar($this->input('codigo_ponto')),
+            ]);
+        }
+    }
+
     public function rules(): array
     {
         $idEmpresa = EmpresaContext::id();
+        $barbeiroId = (int) $this->route('id');
 
         return [
             'id_empresa' => ['prohibited'],
             'nome' => ['sometimes', 'string', 'max:255'],
             'telefone' => ['nullable', 'string', 'max:20'],
+            'codigo_ponto' => CodigoPonto::regras($barbeiroId > 0 ? $barbeiroId : null),
             'status_operacional' => [
                 'sometimes',
                 'string',

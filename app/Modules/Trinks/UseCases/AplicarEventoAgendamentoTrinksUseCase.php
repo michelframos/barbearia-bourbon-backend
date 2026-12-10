@@ -8,6 +8,7 @@ use App\Modules\Trinks\Services\TrinksHttpClient;
 use App\Modules\Trinks\Services\TrinksVinculoService;
 use App\Modules\Trinks\Support\TrinksStatusMap;
 use App\Modules\Trinks\Support\TrinksSyncContext;
+use App\Modules\Trinks\Support\TrinksSyncModos;
 use App\Modules\Trinks\Support\TrinksTexto;
 
 class AplicarEventoAgendamentoTrinksUseCase
@@ -29,6 +30,10 @@ class AplicarEventoAgendamentoTrinksUseCase
             ->first();
 
         if ($empresa === null || ! $empresa->integracaoTrinksPronta()) {
+            return;
+        }
+
+        if (! $empresa->trinksPodeReceber(TrinksSyncModos::ITEM_AGENDAMENTOS)) {
             return;
         }
 
@@ -93,14 +98,38 @@ class AplicarEventoAgendamentoTrinksUseCase
             (int) ($evento['IdDoClienteNoEstabelecimento'] ?? 0),
             (string) ($evento['NomeDoCliente'] ?? 'Cliente'),
             $telefone,
+            $empresa->trinksPodeReceber(TrinksSyncModos::ITEM_CLIENTES),
         );
-        $barbeiro = $vinculo->barbeiroLocal(
+        $profissionalId = isset($evento['IdDoProfissionalNoEstabelecimento'])
+            ? (int) $evento['IdDoProfissionalNoEstabelecimento']
+            : null;
+        $papel = $vinculo->resolverProfissionalAgendamento(
             $idEmpresa,
-            isset($evento['IdDoProfissionalNoEstabelecimento'])
-                ? (int) $evento['IdDoProfissionalNoEstabelecimento']
-                : null,
-            null,
+            $profissionalId,
+            isset($evento['NomeDoProfissional']) ? (string) $evento['NomeDoProfissional'] : null,
+            [],
+            $empresa->trinksPodeReceber(TrinksSyncModos::ITEM_BARBEIROS),
+            $empresa->trinksPodeReceber(TrinksSyncModos::ITEM_ASSISTENTES),
         );
+        $barbeiro = $papel['barbeiro'];
+        $assistente = $papel['assistente'];
+
+        $assistenteId = isset($evento['IdDoAssistenteNoEstabelecimento'])
+            ? (int) $evento['IdDoAssistenteNoEstabelecimento']
+            : (isset($evento['IdDoAssistente']) ? (int) $evento['IdDoAssistente'] : 0);
+
+        if ($assistenteId > 0) {
+            $assistenteDoEvento = $vinculo->assistenteLocal(
+                $idEmpresa,
+                $assistenteId,
+                isset($evento['NomeDoAssistente']) ? (string) $evento['NomeDoAssistente'] : null,
+                $empresa->trinksPodeReceber(TrinksSyncModos::ITEM_ASSISTENTES),
+            );
+            if ($assistenteDoEvento !== null) {
+                $assistente = $assistenteDoEvento;
+            }
+        }
+
         $servico = $vinculo->servicoLocal(
             $idEmpresa,
             (int) ($evento['IdDoServicoNoEstabelecimento'] ?? 0),
@@ -108,6 +137,7 @@ class AplicarEventoAgendamentoTrinksUseCase
             $duracao,
             $preco,
             true,
+            $empresa->trinksPodeReceber(TrinksSyncModos::ITEM_SERVICOS),
         );
 
         $vinculo->garantirBarbeiroServico($idEmpresa, $barbeiro?->id, (int) $servico->id);
@@ -130,10 +160,14 @@ class AplicarEventoAgendamentoTrinksUseCase
             'trinks_sincronizado_em' => now(),
         ];
 
+        if ($assistente !== null) {
+            $dados['id_assistente'] = $assistente->id;
+        }
+
         if ($agendamento === null) {
             AgendamentoModel::query()->create($dados + [
                 'id_empresa' => $idEmpresa,
-                'id_assistente' => null,
+                'id_assistente' => $assistente?->id,
                 'status' => 'a',
             ]);
 

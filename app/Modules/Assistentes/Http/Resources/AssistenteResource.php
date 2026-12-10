@@ -17,6 +17,7 @@ class AssistenteResource extends JsonResource
             'id_empresa' => $this->id_empresa,
             'nome' => $this->nome,
             'telefone' => $this->telefone,
+            'codigo_ponto' => $this->codigo_ponto,
             'turno' => $this->turno,
             'ordem_sequencial' => $this->ordem_sequencial,
             'hora_checkin' => $this->hora_checkin?->toIso8601String(),

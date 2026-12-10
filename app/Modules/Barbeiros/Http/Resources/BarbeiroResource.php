@@ -49,6 +49,7 @@ class BarbeiroResource extends JsonResource
             'id_empresa' => $this->id_empresa,
             'nome' => $this->nome,
             'telefone' => $this->telefone,
+            'codigo_ponto' => $this->codigo_ponto,
             'foto' => $this->foto,
             'foto_url' => $this->foto ? '/storage/'.$this->foto : null,
             'status_operacional' => $this->status_operacional,

@@ -2,6 +2,7 @@
 
 namespace App\Modules\Core\Http\Resources;
 
+use App\Modules\Trinks\Support\TrinksSyncModos;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -37,6 +38,9 @@ class EmpresaResource extends JsonResource
             'trinks_estabelecimento_id' => $this->trinks_estabelecimento_id,
             'trinks_api_key_definida' => filled($this->trinks_api_key),
             'trinks_webhook_url' => url('/api/webhooks/trinks'),
+            'trinks_sync_modos' => TrinksSyncModos::mesclar(
+                is_array($this->trinks_sync_modos) ? $this->trinks_sync_modos : null,
+            ),
         ];
     }
 }

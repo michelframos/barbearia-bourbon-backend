@@ -2,6 +2,7 @@
 
 namespace App\Modules\Core\Models;
 
+use App\Modules\Trinks\Support\TrinksSyncModos;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -52,6 +53,7 @@ class Empresa extends Model
         'trinks_ativo',
         'trinks_estabelecimento_id',
         'trinks_api_key',
+        'trinks_sync_modos',
     ];
 
     protected $hidden = [
@@ -71,6 +73,7 @@ class Empresa extends Model
             'cursor_sequencial_data' => 'date',
             'trinks_ativo' => 'boolean',
             'trinks_api_key' => 'encrypted',
+            'trinks_sync_modos' => 'array',
         ];
     }
 
@@ -79,5 +82,27 @@ class Empresa extends Model
         return (bool) $this->trinks_ativo
             && filled($this->trinks_estabelecimento_id)
             && filled($this->trinks_api_key);
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $override
+     * @return array<string, string>
+     */
+    public function trinksSyncModosEfetivos(?array $override = null): array
+    {
+        return TrinksSyncModos::mesclar(
+            is_array($this->trinks_sync_modos) ? $this->trinks_sync_modos : null,
+            $override,
+        );
+    }
+
+    public function trinksPodeEnviar(string $item, ?array $override = null): bool
+    {
+        return TrinksSyncModos::podeEnviar($this->trinksSyncModosEfetivos($override), $item);
+    }
+
+    public function trinksPodeReceber(string $item, ?array $override = null): bool
+    {
+        return TrinksSyncModos::podeReceber($this->trinksSyncModosEfetivos($override), $item);
     }
 }

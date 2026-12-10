@@ -6,6 +6,7 @@ use App\Modules\Agendamentos\Models\AgendamentoModel;
 use App\Modules\Core\Models\Empresa;
 use App\Modules\Trinks\Services\TrinksHttpClient;
 use App\Modules\Trinks\Services\TrinksVinculoService;
+use App\Modules\Trinks\Support\TrinksSyncModos;
 use Illuminate\Validation\ValidationException;
 
 class ExportarAgendamentosLocaisUseCase
@@ -13,14 +14,24 @@ class ExportarAgendamentosLocaisUseCase
     public function __construct(private readonly EnviarAgendamentoParaTrinksUseCase $enviar) {}
 
     /**
+     * @param  array<string, mixed>|null  $modosOverride
      * @return array{enviados: int, erros: array<int, string>}
      */
-    public function execute(Empresa $empresa): array
+    public function execute(Empresa $empresa, ?array $modosOverride = null): array
     {
         if (! $empresa->trinks_ativo || ! $empresa->integracaoTrinksPronta()) {
             throw ValidationException::withMessages([
                 'trinks' => ['Ative a integração e informe a chave e o ID do estabelecimento da Trinks.'],
             ]);
+        }
+
+        $modos = $empresa->trinksSyncModosEfetivos($modosOverride);
+
+        if (! TrinksSyncModos::podeEnviar($modos, TrinksSyncModos::ITEM_AGENDAMENTOS)) {
+            return [
+                'enviados' => 0,
+                'erros' => [],
+            ];
         }
 
         $client = TrinksHttpClient::para($empresa);
@@ -50,6 +61,7 @@ class ExportarAgendamentosLocaisUseCase
                     EnviarAgendamentoParaTrinksUseCase::ACAO_SALVAR,
                     $client,
                     $vinculo,
+                    $modos,
                 );
                 $enviados++;
             } catch (ValidationException $exception) {
