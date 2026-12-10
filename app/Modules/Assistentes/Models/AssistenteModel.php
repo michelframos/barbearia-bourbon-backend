@@ -30,6 +30,7 @@ class AssistenteModel extends Model
         'id',
         'nome',
         'telefone',
+        'codigo_ponto',
         'turno',
         'ordem_sequencial',
         'hora_checkin',

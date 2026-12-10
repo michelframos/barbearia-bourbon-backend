@@ -4,6 +4,7 @@ namespace App\Modules\Core\Http\Requests;
 
 use App\Modules\Core\Models\Empresa;
 use App\Modules\Core\Support\EmpresaContext;
+use App\Modules\Trinks\Support\TrinksSyncModos;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -79,6 +80,12 @@ class UpdateEmpresaRequest extends FormRequest
             'trinks_ativo' => ['sometimes', 'boolean'],
             'trinks_estabelecimento_id' => ['sometimes', 'nullable', 'string', 'max:50'],
             'trinks_api_key' => ['sometimes', 'nullable', 'string', 'max:500'],
+            'trinks_sync_modos' => ['sometimes', 'array'],
+            'trinks_sync_modos.agendamentos' => ['sometimes', 'string', Rule::in(TrinksSyncModos::MODOS)],
+            'trinks_sync_modos.clientes' => ['sometimes', 'string', Rule::in(TrinksSyncModos::MODOS)],
+            'trinks_sync_modos.barbeiros' => ['sometimes', 'string', Rule::in(TrinksSyncModos::MODOS)],
+            'trinks_sync_modos.assistentes' => ['sometimes', 'string', Rule::in(TrinksSyncModos::MODOS)],
+            'trinks_sync_modos.servicos' => ['sometimes', 'string', Rule::in(TrinksSyncModos::MODOS)],
         ];
     }
 

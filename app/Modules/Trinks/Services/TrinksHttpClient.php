@@ -200,14 +200,18 @@ class TrinksHttpClient
             return;
         }
 
-        $mensagem = $response->status() === 401 || $response->status() === 403
-            ? 'A chave da API da Trinks foi recusada.'
-            : $this->mensagem($response);
+        $status = $response->status();
 
-        throw new TrinksApiException($mensagem, $response->status());
+        $mensagem = match (true) {
+            in_array($status, [401, 403], true) => 'A chave da API da Trinks foi recusada.',
+            $status === 429 => 'A Trinks limitou as requisições (429). Aguarde cerca de 1 minuto e tente de novo. O plano padrão permite 60 req/min e 5.000/mês.',
+            default => $this->mensagem($response, $status),
+        };
+
+        throw new TrinksApiException($mensagem, $status);
     }
 
-    private function mensagem(Response $response): string
+    private function mensagem(Response $response, ?int $status = null): string
     {
         $json = $response->json();
 
@@ -227,9 +231,15 @@ class TrinksHttpClient
             if (filled($json['Message'] ?? null)) {
                 return (string) $json['Message'];
             }
+
+            if (filled($json['message'] ?? null)) {
+                return (string) $json['message'];
+            }
         }
 
-        return 'Falha na comunicação com a Trinks.';
+        $status ??= $response->status();
+
+        return 'Falha na comunicação com a Trinks (HTTP '.$status.').';
     }
 
     private function idCriado(Response $response): int

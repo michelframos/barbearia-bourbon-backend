@@ -8,6 +8,7 @@ use App\Modules\Trinks\Exceptions\TrinksApiException;
 use App\Modules\Trinks\Services\TrinksHttpClient;
 use App\Modules\Trinks\Services\TrinksVinculoService;
 use App\Modules\Trinks\Support\TrinksSyncContext;
+use App\Modules\Trinks\Support\TrinksSyncModos;
 use Illuminate\Validation\ValidationException;
 
 class EnviarAgendamentoParaTrinksUseCase
@@ -17,6 +18,9 @@ class EnviarAgendamentoParaTrinksUseCase
     public const ACAO_CONFIRMAR = 'confirmar';
 
     public const ACAO_CANCELAR = 'cancelar';
+
+    /** @var array<string, string>|null */
+    private ?array $modosOverride = null;
 
     public function execute(AgendamentoModel $agendamento, string $acao = self::ACAO_SALVAR): void
     {
@@ -36,18 +40,32 @@ class EnviarAgendamentoParaTrinksUseCase
             ]);
         }
 
+        if (! $empresa->trinksPodeEnviar(TrinksSyncModos::ITEM_AGENDAMENTOS)) {
+            return;
+        }
+
         $client = TrinksHttpClient::para($empresa);
         $this->enviarComCliente($empresa, $agendamento, $acao, $client, new TrinksVinculoService($client));
     }
 
+    /**
+     * @param  array<string, string>|null  $modosOverride
+     */
     public function enviarComCliente(
         Empresa $empresa,
         AgendamentoModel $agendamento,
         string $acao,
         TrinksHttpClient $client,
         TrinksVinculoService $vinculo,
+        ?array $modosOverride = null,
     ): void {
+        $this->modosOverride = $modosOverride;
+
         if (! $empresa->trinks_ativo || TrinksSyncContext::isInbound()) {
+            return;
+        }
+
+        if (! $empresa->trinksPodeEnviar(TrinksSyncModos::ITEM_AGENDAMENTOS, $modosOverride)) {
             return;
         }
 
@@ -57,9 +75,9 @@ class EnviarAgendamentoParaTrinksUseCase
             if ($acao === self::ACAO_CANCELAR || $model->status_agenda === AgendamentoModel::STATUS_CANCELADO) {
                 $this->cancelar($model, $client);
             } elseif ($acao === self::ACAO_CONFIRMAR) {
-                $this->confirmar($model, $client, $vinculo);
+                $this->confirmar($empresa, $model, $client, $vinculo);
             } else {
-                $this->salvar($model, $client, $vinculo);
+                $this->salvar($empresa, $model, $client, $vinculo);
             }
 
             $model->update([
@@ -77,11 +95,15 @@ class EnviarAgendamentoParaTrinksUseCase
         }
     }
 
-    private function salvar(AgendamentoModel $model, TrinksHttpClient $client, TrinksVinculoService $vinculo): void
-    {
+    private function salvar(
+        Empresa $empresa,
+        AgendamentoModel $model,
+        TrinksHttpClient $client,
+        TrinksVinculoService $vinculo,
+    ): void {
         if (filled($model->trinks_agendamento_id)) {
-            $assistenteId = $this->assistenteId($model, $vinculo, $this->profissionalId($model, $vinculo));
-            $client->editarAgendamento((int) $model->trinks_agendamento_id, $this->payload($model, $vinculo, false));
+            $assistenteId = $this->assistenteId($empresa, $model, $vinculo, $this->profissionalId($empresa, $model, $vinculo));
+            $client->editarAgendamento((int) $model->trinks_agendamento_id, $this->payload($empresa, $model, $vinculo, false));
 
             if ($assistenteId === null) {
                 $client->removerAssistente((int) $model->trinks_agendamento_id);
@@ -94,14 +116,18 @@ class EnviarAgendamentoParaTrinksUseCase
             return;
         }
 
-        $id = $client->criarAgendamento($this->payload($model, $vinculo, true));
+        $id = $client->criarAgendamento($this->payload($empresa, $model, $vinculo, true));
         $model->update(['trinks_agendamento_id' => $id]);
     }
 
-    private function confirmar(AgendamentoModel $model, TrinksHttpClient $client, TrinksVinculoService $vinculo): void
-    {
+    private function confirmar(
+        Empresa $empresa,
+        AgendamentoModel $model,
+        TrinksHttpClient $client,
+        TrinksVinculoService $vinculo,
+    ): void {
         if (! filled($model->trinks_agendamento_id)) {
-            $id = $client->criarAgendamento($this->payload($model, $vinculo, true));
+            $id = $client->criarAgendamento($this->payload($empresa, $model, $vinculo, true));
             $model->update(['trinks_agendamento_id' => $id]);
 
             return;
@@ -122,8 +148,12 @@ class EnviarAgendamentoParaTrinksUseCase
     /**
      * @return array<string, mixed>
      */
-    private function payload(AgendamentoModel $model, TrinksVinculoService $vinculo, bool $incluirConfirmado): array
-    {
+    private function payload(
+        Empresa $empresa,
+        AgendamentoModel $model,
+        TrinksVinculoService $vinculo,
+        bool $incluirConfirmado,
+    ): array {
         $cliente = $model->cliente;
         $servico = $model->servico;
 
@@ -131,14 +161,20 @@ class EnviarAgendamentoParaTrinksUseCase
             throw new TrinksApiException('Agendamento sem cliente ou serviço para enviar à Trinks.');
         }
 
-        $profissionalId = $this->profissionalId($model, $vinculo);
-        $assistenteId = $this->assistenteId($model, $vinculo, $profissionalId);
+        $profissionalId = $this->profissionalId($empresa, $model, $vinculo);
+        $assistenteId = $this->assistenteId($empresa, $model, $vinculo, $profissionalId);
         $data = $model->data?->format('Y-m-d');
         $hora = substr((string) $model->hora, 0, 5);
 
         $corpo = [
-            'servicoId' => $vinculo->servicoIdParaEnvio($servico),
-            'clienteId' => $vinculo->clienteIdParaEnvio($cliente),
+            'servicoId' => $vinculo->servicoIdParaEnvio(
+                $servico,
+                $empresa->trinksPodeEnviar(TrinksSyncModos::ITEM_SERVICOS, $this->modosOverride),
+            ),
+            'clienteId' => $vinculo->clienteIdParaEnvio(
+                $cliente,
+                $empresa->trinksPodeEnviar(TrinksSyncModos::ITEM_CLIENTES, $this->modosOverride),
+            ),
             'dataHoraInicio' => $data.'T'.$hora.':00',
             'duracaoEmMinutos' => max(1, min(9999, (int) $servico->duracao_minutos)),
             'valor' => max(0, (float) $servico->preco),
@@ -163,14 +199,28 @@ class EnviarAgendamentoParaTrinksUseCase
         return $corpo;
     }
 
-    private function profissionalId(AgendamentoModel $model, TrinksVinculoService $vinculo): ?int
-    {
-        return $vinculo->profissionalIdParaEnvio($model->barbeiro);
+    private function profissionalId(
+        Empresa $empresa,
+        AgendamentoModel $model,
+        TrinksVinculoService $vinculo,
+    ): ?int {
+        return $vinculo->profissionalIdParaEnvio(
+            $model->barbeiro,
+            $empresa->trinksPodeEnviar(TrinksSyncModos::ITEM_BARBEIROS, $this->modosOverride),
+        );
     }
 
-    private function assistenteId(AgendamentoModel $model, TrinksVinculoService $vinculo, ?int $profissionalId): ?int
-    {
-        $assistenteId = $vinculo->assistenteIdParaEnvio($model->assistente);
+    private function assistenteId(
+        Empresa $empresa,
+        AgendamentoModel $model,
+        TrinksVinculoService $vinculo,
+        ?int $profissionalId,
+    ): ?int {
+        if (! $empresa->trinksPodeEnviar(TrinksSyncModos::ITEM_ASSISTENTES, $this->modosOverride)) {
+            return null;
+        }
+
+        $assistenteId = $vinculo->assistenteIdParaEnvio($model->assistente, true);
 
         if ($assistenteId !== null && $assistenteId === $profissionalId) {
             return null;

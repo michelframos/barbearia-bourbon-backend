@@ -31,6 +31,7 @@ class BarbeiroModel extends Model
         'id',
         'nome',
         'telefone',
+        'codigo_ponto',
         'foto',
         'status_operacional',
         'hora_entrada',

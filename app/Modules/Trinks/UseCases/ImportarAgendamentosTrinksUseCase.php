@@ -9,6 +9,7 @@ use App\Modules\Trinks\Services\TrinksHttpClient;
 use App\Modules\Trinks\Services\TrinksVinculoService;
 use App\Modules\Trinks\Support\TrinksStatusMap;
 use App\Modules\Trinks\Support\TrinksSyncContext;
+use App\Modules\Trinks\Support\TrinksSyncModos;
 use App\Modules\Trinks\Support\TrinksTexto;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -16,9 +17,10 @@ use Illuminate\Validation\ValidationException;
 class ImportarAgendamentosTrinksUseCase
 {
     /**
+     * @param  array<string, mixed>|null  $modosOverride
      * @return array{criados: int, vinculados: int, ignorados: int, erros: array<int, string>}
      */
-    public function execute(Empresa $empresa): array
+    public function execute(Empresa $empresa, ?array $modosOverride = null): array
     {
         if (! $empresa->trinks_ativo || ! $empresa->integracaoTrinksPronta()) {
             throw ValidationException::withMessages([
@@ -26,16 +28,22 @@ class ImportarAgendamentosTrinksUseCase
             ]);
         }
 
-        $client = TrinksHttpClient::para($empresa);
-        $vinculo = new TrinksVinculoService($client);
-        $dataInicio = now()->startOfDay()->format('Y-m-d\TH:i:s');
-        $page = 1;
+        $modos = $empresa->trinksSyncModosEfetivos($modosOverride);
         $resultado = [
             'criados' => 0,
             'vinculados' => 0,
             'ignorados' => 0,
             'erros' => [],
         ];
+
+        if (! TrinksSyncModos::podeReceber($modos, TrinksSyncModos::ITEM_AGENDAMENTOS)) {
+            return $resultado;
+        }
+
+        $client = TrinksHttpClient::para($empresa);
+        $vinculo = new TrinksVinculoService($client);
+        $dataInicio = now()->startOfDay()->format('Y-m-d\TH:i:s');
+        $page = 1;
 
         do {
             $lista = $client->listarAgendamentos($page, $dataInicio);
@@ -44,7 +52,7 @@ class ImportarAgendamentosTrinksUseCase
                     continue;
                 }
 
-                $this->importarItem($empresa, $vinculo, $item, $resultado);
+                $this->importarItem($empresa, $vinculo, $item, $modos, $resultado);
             }
 
             $totalPages = max(1, (int) ($lista['totalPages'] ?? 1));
@@ -56,10 +64,16 @@ class ImportarAgendamentosTrinksUseCase
 
     /**
      * @param  array<string, mixed>  $item
+     * @param  array<string, string>  $modos
      * @param  array{criados: int, vinculados: int, ignorados: int, erros: array<int, string>}  $resultado
      */
-    private function importarItem(Empresa $empresa, TrinksVinculoService $vinculo, array $item, array &$resultado): void
-    {
+    private function importarItem(
+        Empresa $empresa,
+        TrinksVinculoService $vinculo,
+        array $item,
+        array $modos,
+        array &$resultado,
+    ): void {
         $trinksId = (int) ($item['id'] ?? 0);
         $statusId = (int) ($item['status']['id'] ?? 0);
 
@@ -91,20 +105,41 @@ class ImportarAgendamentosTrinksUseCase
         }
 
         try {
-            TrinksSyncContext::withoutOutbound(function () use ($vinculo, $item, $trinksId, $statusId, $idEmpresa, $clientePayload, $servicoPayload, &$resultado): void {
+            TrinksSyncContext::withoutOutbound(function () use ($vinculo, $item, $trinksId, $statusId, $idEmpresa, $clientePayload, $servicoPayload, $modos, &$resultado): void {
                 [$data, $hora] = TrinksTexto::partirDataHora((string) ($item['dataHoraInicio'] ?? ''));
                 $profissional = is_array($item['profissional'] ?? null) ? $item['profissional'] : [];
+                $assistentePayload = is_array($item['assistente'] ?? null) ? $item['assistente'] : [];
+                $assistenteIdPayload = (int) ($item['assistenteId'] ?? ($assistentePayload['id'] ?? 0));
 
-                $barbeiro = $vinculo->barbeiroLocal(
+                $papel = $vinculo->resolverProfissionalAgendamento(
                     $idEmpresa,
                     isset($profissional['id']) ? (int) $profissional['id'] : null,
                     isset($profissional['nome']) ? (string) $profissional['nome'] : null,
+                    $profissional,
+                    TrinksSyncModos::podeReceber($modos, TrinksSyncModos::ITEM_BARBEIROS),
+                    TrinksSyncModos::podeReceber($modos, TrinksSyncModos::ITEM_ASSISTENTES),
                 );
+                $barbeiro = $papel['barbeiro'];
+                $assistente = $papel['assistente'];
+
+                if ($assistenteIdPayload > 0) {
+                    $assistenteDoAgendamento = $vinculo->assistenteLocal(
+                        $idEmpresa,
+                        $assistenteIdPayload,
+                        isset($assistentePayload['nome']) ? (string) $assistentePayload['nome'] : null,
+                        TrinksSyncModos::podeReceber($modos, TrinksSyncModos::ITEM_ASSISTENTES),
+                    );
+                    if ($assistenteDoAgendamento !== null) {
+                        $assistente = $assistenteDoAgendamento;
+                    }
+                }
+
                 $clienteLocal = $vinculo->clienteLocal(
                     $idEmpresa,
                     (int) $clientePayload['id'],
                     (string) ($clientePayload['nome'] ?? 'Cliente'),
                     null,
+                    TrinksSyncModos::podeReceber($modos, TrinksSyncModos::ITEM_CLIENTES),
                 );
                 $servicoLocal = $vinculo->servicoLocal(
                     $idEmpresa,
@@ -112,6 +147,8 @@ class ImportarAgendamentosTrinksUseCase
                     (string) ($servicoPayload['nome'] ?? 'Serviço'),
                     (int) ($item['duracaoEmMinutos'] ?? 30),
                     TrinksTexto::decimal($item['valor'] ?? 0),
+                    false,
+                    TrinksSyncModos::podeReceber($modos, TrinksSyncModos::ITEM_SERVICOS),
                 );
 
                 $slot = null;
@@ -134,6 +171,10 @@ class ImportarAgendamentosTrinksUseCase
                     $slot->trinks_sync_erro = null;
                     $slot->trinks_sincronizado_em = now();
 
+                    if ($assistente !== null) {
+                        $slot->id_assistente = $assistente->id;
+                    }
+
                     if ($slot->trashed()) {
                         $slot->status_agenda = TrinksStatusMap::deId($statusId) ?? AgendamentoModel::STATUS_AGENDADO;
                         $slot->restore();
@@ -147,13 +188,13 @@ class ImportarAgendamentosTrinksUseCase
 
                 $vinculo->garantirBarbeiroServico($idEmpresa, $barbeiro?->id, (int) $servicoLocal->id);
 
-                DB::transaction(function () use ($idEmpresa, $data, $hora, $clienteLocal, $barbeiro, $servicoLocal, $item, $statusId, $trinksId): void {
+                DB::transaction(function () use ($idEmpresa, $data, $hora, $clienteLocal, $barbeiro, $assistente, $servicoLocal, $item, $statusId, $trinksId): void {
                     AgendamentoModel::query()->create([
                         'id_empresa' => $idEmpresa,
                         'data' => $data,
                         'hora' => $hora,
                         'id_cliente' => $clienteLocal->id,
-                        'id_assistente' => null,
+                        'id_assistente' => $assistente?->id,
                         'id_barbeiro' => $barbeiro?->id,
                         'id_servico' => $servicoLocal->id,
                         'observacoes' => $item['observacoesDoEstabelecimento'] ?? null,
