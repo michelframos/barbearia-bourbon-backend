@@ -30,6 +30,9 @@ return [
 
     'trinks' => [
         'base_url' => env('TRINKS_BASE_URL', 'https://api.trinks.com'),
+        // URL pública completa do webhook (host da API, não do frontend).
+        'webhook_url' => env('TRINKS_WEBHOOK_URL')
+            ?: rtrim((string) env('APP_URL', 'http://localhost'), '/').'/api/webhooks/trinks',
     ],
 
     'slack' => [

@@ -37,7 +37,7 @@ class EmpresaResource extends JsonResource
             'trinks_ativo' => (bool) $this->trinks_ativo,
             'trinks_estabelecimento_id' => $this->trinks_estabelecimento_id,
             'trinks_api_key_definida' => filled($this->trinks_api_key),
-            'trinks_webhook_url' => url('/api/webhooks/trinks'),
+            'trinks_webhook_url' => (string) config('services.trinks.webhook_url'),
             'trinks_sync_modos' => TrinksSyncModos::mesclar(
                 is_array($this->trinks_sync_modos) ? $this->trinks_sync_modos : null,
             ),
