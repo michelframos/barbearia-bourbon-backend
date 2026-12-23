@@ -11,12 +11,17 @@ use App\Modules\Core\Models\Empresa;
 use App\Modules\Core\Support\EmpresaContext;
 use App\Modules\Servicos\Models\ServicoModel;
 use App\Modules\Trinks\Contracts\VerifiesTrinksSnsSignature;
+use App\Modules\Trinks\Exceptions\TrinksApiException;
+use App\Modules\Trinks\Models\TrinksWebhookLog;
+use App\Modules\Trinks\Support\ResultadoEventoTrinks;
 use App\Modules\Trinks\Support\TrinksSyncModos;
+use App\Modules\Trinks\UseCases\AplicarEventoAgendamentoTrinksUseCase;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Laravel\Sanctum\Sanctum;
+use RuntimeException;
 use Tests\TestCase;
 
 class IntegracaoTrinksTest extends TestCase
@@ -395,6 +400,153 @@ class IntegracaoTrinksTest extends TestCase
         $this->assertDatabaseMissing('agendamentos', [
             'trinks_agendamento_id' => 90011,
         ]);
+    }
+
+    public function test_webhook_registra_processado_ignorado_e_duplicado(): void
+    {
+        $this->ativarTrinks();
+        $this->ignorarAssinaturaSns();
+        Http::fake(fn () => Http::response(['page' => 1, 'totalPages' => 1, 'data' => []], 200));
+
+        $envelope = $this->envelopeSns(
+            'msg-log-1',
+            'Notification',
+            json_encode($this->eventoAgendamento(11, 60001), JSON_THROW_ON_ERROR),
+        );
+
+        $this->postJson('/api/webhooks/trinks', $envelope)->assertOk();
+        $this->postJson('/api/webhooks/trinks', $envelope)->assertOk();
+
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-log-1',
+            'status' => TrinksWebhookLog::STATUS_PROCESSADO,
+            'id_empresa' => EmpresaContext::id(),
+            'id_estabelecimento_trinks' => '1253',
+            'tipo_evento' => 11,
+            'id_agendamento_trinks' => 60001,
+            'http_status' => 200,
+        ]);
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-log-1',
+            'status' => TrinksWebhookLog::STATUS_IGNORADO,
+            'motivo' => 'Mensagem já processada (duplicada).',
+        ]);
+
+        Empresa::query()->find(EmpresaContext::id())->update(['trinks_ativo' => false]);
+
+        $this->postJson('/api/webhooks/trinks', $this->envelopeSns(
+            'msg-log-off',
+            'Notification',
+            json_encode($this->eventoAgendamento(11, 60002), JSON_THROW_ON_ERROR),
+        ))->assertOk();
+
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-log-off',
+            'status' => TrinksWebhookLog::STATUS_IGNORADO,
+            'motivo' => 'Integração Trinks desligada para a empresa.',
+            'id_empresa' => EmpresaContext::id(),
+        ]);
+
+        $log = TrinksWebhookLog::query()->where('message_id', 'msg-log-off')->firstOrFail();
+        $this->assertStringContainsString('msg-log-off', (string) $log->payload);
+    }
+
+    public function test_webhook_registra_erro_de_assinatura_e_corpo_invalido(): void
+    {
+        $this->ativarTrinks();
+        $this->app->instance(VerifiesTrinksSnsSignature::class, new class implements VerifiesTrinksSnsSignature
+        {
+            public function assertValid(array $envelope): void
+            {
+                throw new TrinksApiException('Assinatura SNS inválida.');
+            }
+        });
+
+        $this->postJson('/api/webhooks/trinks', $this->envelopeSns(
+            'msg-assinatura',
+            'Notification',
+            json_encode($this->eventoAgendamento(11, 60003), JSON_THROW_ON_ERROR),
+        ))->assertStatus(403);
+
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-assinatura',
+            'status' => TrinksWebhookLog::STATUS_ERRO,
+            'motivo' => 'Assinatura SNS inválida.',
+            'http_status' => 403,
+            'id_estabelecimento_trinks' => '1253',
+        ]);
+
+        $this->call('POST', '/api/webhooks/trinks', [], [], [], ['CONTENT_TYPE' => 'text/plain'], 'nao e json')
+            ->assertOk();
+
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'payload' => 'nao e json',
+            'status' => TrinksWebhookLog::STATUS_IGNORADO,
+            'motivo' => 'Corpo vazio ou não é JSON.',
+        ]);
+    }
+
+    public function test_webhook_registra_excecao_do_processamento(): void
+    {
+        $this->ativarTrinks();
+        $this->ignorarAssinaturaSns();
+        $this->app->instance(AplicarEventoAgendamentoTrinksUseCase::class, new class extends AplicarEventoAgendamentoTrinksUseCase
+        {
+            public function execute(array $evento): ResultadoEventoTrinks
+            {
+                throw new RuntimeException('Falha simulada');
+            }
+        });
+
+        $this->postJson('/api/webhooks/trinks', $this->envelopeSns(
+            'msg-excecao',
+            'Notification',
+            json_encode($this->eventoAgendamento(11, 60004), JSON_THROW_ON_ERROR),
+        ))->assertStatus(500);
+
+        $log = TrinksWebhookLog::query()->where('message_id', 'msg-excecao')->firstOrFail();
+        $this->assertSame(TrinksWebhookLog::STATUS_ERRO, $log->status);
+        $this->assertSame(500, $log->http_status);
+        $this->assertStringContainsString('Falha simulada', (string) $log->erro);
+    }
+
+    public function test_listagem_de_logs_do_webhook_mostra_da_empresa_e_sem_empresa(): void
+    {
+        $this->ativarTrinks();
+
+        TrinksWebhookLog::query()->create([
+            'id_empresa' => EmpresaContext::id(),
+            'status' => TrinksWebhookLog::STATUS_PROCESSADO,
+            'motivo' => 'da empresa',
+        ]);
+        TrinksWebhookLog::query()->create([
+            'id_estabelecimento_trinks' => '1253',
+            'status' => TrinksWebhookLog::STATUS_ERRO,
+            'motivo' => 'sem empresa, mesmo estabelecimento',
+        ]);
+        TrinksWebhookLog::query()->create([
+            'id_empresa' => EmpresaContext::id() + 999,
+            'status' => TrinksWebhookLog::STATUS_PROCESSADO,
+            'motivo' => 'outra empresa',
+        ]);
+        TrinksWebhookLog::query()->create([
+            'id_estabelecimento_trinks' => '9999',
+            'status' => TrinksWebhookLog::STATUS_IGNORADO,
+            'motivo' => 'outro estabelecimento',
+        ]);
+
+        $response = $this->getJson('/api/trinks/webhook-logs')->assertOk();
+        $motivos = collect($response->json('data'))->pluck('motivo')->all();
+
+        $this->assertEqualsCanonicalizing(
+            ['da empresa', 'sem empresa, mesmo estabelecimento', 'outro estabelecimento'],
+            $motivos,
+        );
+
+        $this->getJson('/api/trinks/webhook-logs?status=erro')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.motivo', 'sem empresa, mesmo estabelecimento');
     }
 
     public function test_importar_recebe_assistente_quando_modo_permite(): void

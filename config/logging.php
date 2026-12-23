@@ -81,6 +81,14 @@ return [
             'replace_placeholders' => true,
         ],
 
+        'trinks_webhook' => [
+            'driver' => 'daily',
+            'path' => storage_path('logs/trinks-webhook.log'),
+            'level' => 'debug',
+            'days' => env('LOG_TRINKS_WEBHOOK_DAYS', 30),
+            'replace_placeholders' => true,
+        ],
+
         'slack' => [
             'driver' => 'slack',
             'url' => env('LOG_SLACK_WEBHOOK_URL'),
