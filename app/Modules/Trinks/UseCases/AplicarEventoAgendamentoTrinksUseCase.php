@@ -6,6 +6,7 @@ use App\Modules\Agendamentos\Models\AgendamentoModel;
 use App\Modules\Core\Models\Empresa;
 use App\Modules\Trinks\Services\TrinksHttpClient;
 use App\Modules\Trinks\Services\TrinksVinculoService;
+use App\Modules\Trinks\Support\EventoAgendamentoTrinks;
 use App\Modules\Trinks\Support\ResultadoEventoTrinks;
 use App\Modules\Trinks\Support\TrinksStatusMap;
 use App\Modules\Trinks\Support\TrinksSyncContext;
@@ -19,10 +20,13 @@ class AplicarEventoAgendamentoTrinksUseCase
      */
     public function execute(array $evento): ResultadoEventoTrinks
     {
-        $tipo = (int) ($evento['TipoDeEvento'] ?? 0);
+        $tipo = EventoAgendamentoTrinks::fromPayload($evento);
 
-        if (! in_array($tipo, [11, 12, 13], true)) {
-            return ResultadoEventoTrinks::ignorado("Tipo de evento {$tipo} não tratado.");
+        if ($tipo === null) {
+            $tipoRecebido = $this->descrever($evento['TipoDeEvento'] ?? null);
+            $acaoRecebida = $this->descrever($evento['Action'] ?? null);
+
+            return ResultadoEventoTrinks::ignorado("Combinação não tratada: TipoDeEvento {$tipoRecebido}, Action {$acaoRecebida}.");
         }
 
         $estabelecimento = (string) ($evento['IdDoEstabelecimento'] ?? '');
@@ -53,21 +57,73 @@ class AplicarEventoAgendamentoTrinksUseCase
             return ResultadoEventoTrinks::ignorado('Evento sem IdDoAgendamento.', $idEmpresa);
         }
 
-        return TrinksSyncContext::withoutOutbound(function () use ($empresa, $evento, $tipo, $trinksId, $idEmpresa): ResultadoEventoTrinks {
-            if ($tipo === 13) {
-                return $this->excluir($idEmpresa, $trinksId);
-            }
-
-            return $this->salvar($empresa, $evento, $trinksId);
+        return TrinksSyncContext::withoutOutbound(fn (): ResultadoEventoTrinks => match ($tipo) {
+            EventoAgendamentoTrinks::Inclusao => $this->incluir($empresa, $evento, $trinksId),
+            EventoAgendamentoTrinks::Alteracao => $this->alterar($empresa, $evento, $trinksId),
+            EventoAgendamentoTrinks::Exclusao => $this->excluir($idEmpresa, $trinksId),
         });
+    }
+
+    /**
+     * @param  array<string, mixed>  $evento
+     */
+    private function incluir(Empresa $empresa, array $evento, int $trinksId): ResultadoEventoTrinks
+    {
+        $idEmpresa = (int) $empresa->id;
+
+        if ($this->buscar($idEmpresa, $trinksId) !== null) {
+            return ResultadoEventoTrinks::ignorado("Agendamento {$trinksId} já existe localmente para inclusão.", $idEmpresa);
+        }
+
+        $dados = $this->dados($empresa, $evento, $trinksId);
+
+        if ($dados === null) {
+            return ResultadoEventoTrinks::ignorado('Evento sem cliente ou serviço.', $idEmpresa);
+        }
+
+        $this->criar($idEmpresa, $dados);
+
+        return ResultadoEventoTrinks::processado("Agendamento {$trinksId} criado.", $idEmpresa);
+    }
+
+    /**
+     * @param  array<string, mixed>  $evento
+     */
+    private function alterar(Empresa $empresa, array $evento, int $trinksId): ResultadoEventoTrinks
+    {
+        $idEmpresa = (int) $empresa->id;
+        $dados = $this->dados($empresa, $evento, $trinksId);
+
+        if ($dados === null) {
+            return ResultadoEventoTrinks::ignorado('Evento sem cliente ou serviço.', $idEmpresa);
+        }
+
+        $agendamento = $this->buscar($idEmpresa, $trinksId);
+
+        if ($agendamento === null) {
+            $this->criar($idEmpresa, $dados);
+
+            return ResultadoEventoTrinks::processado("Agendamento {$trinksId} criado a partir de alteração (não existia localmente).", $idEmpresa);
+        }
+
+        if ($agendamento->trashed() && $dados['status_agenda'] !== AgendamentoModel::STATUS_CANCELADO) {
+            $agendamento->restore();
+        }
+
+        $agendamento->update($dados);
+
+        if ($dados['status_agenda'] === AgendamentoModel::STATUS_CANCELADO && ! $agendamento->trashed()) {
+            $agendamento->delete();
+
+            return ResultadoEventoTrinks::processado("Agendamento {$trinksId} atualizado como cancelado.", $idEmpresa);
+        }
+
+        return ResultadoEventoTrinks::processado("Agendamento {$trinksId} atualizado.", $idEmpresa);
     }
 
     private function excluir(int $idEmpresa, int $trinksId): ResultadoEventoTrinks
     {
-        $agendamento = AgendamentoModel::withTrashed()
-            ->where('id_empresa', $idEmpresa)
-            ->where('trinks_agendamento_id', $trinksId)
-            ->first();
+        $agendamento = $this->buscar($idEmpresa, $trinksId);
 
         if ($agendamento === null) {
             return ResultadoEventoTrinks::ignorado("Agendamento {$trinksId} não existe localmente para excluir.", $idEmpresa);
@@ -85,14 +141,44 @@ class AplicarEventoAgendamentoTrinksUseCase
         return ResultadoEventoTrinks::processado("Agendamento {$trinksId} cancelado e excluído.", $idEmpresa);
     }
 
+    private function buscar(int $idEmpresa, int $trinksId): ?AgendamentoModel
+    {
+        return AgendamentoModel::withTrashed()
+            ->where('id_empresa', $idEmpresa)
+            ->where('trinks_agendamento_id', $trinksId)
+            ->first();
+    }
+
+    /**
+     * @param  array<string, mixed>  $dados
+     */
+    private function criar(int $idEmpresa, array $dados): void
+    {
+        AgendamentoModel::query()->create($dados + [
+            'id_empresa' => $idEmpresa,
+            'id_assistente' => null,
+            'status' => 'a',
+        ]);
+    }
+
+    private function descrever(mixed $valor): string
+    {
+        if ($valor === null) {
+            return 'ausente';
+        }
+
+        return is_scalar($valor) ? mb_substr((string) $valor, 0, 20) : 'inválido';
+    }
+
     /**
      * @param  array<string, mixed>  $evento
+     * @return array<string, mixed>|null
      */
-    private function salvar(Empresa $empresa, array $evento, int $trinksId): ResultadoEventoTrinks
+    private function dados(Empresa $empresa, array $evento, int $trinksId): ?array
     {
         if ((int) ($evento['IdDoClienteNoEstabelecimento'] ?? 0) <= 0
             || (int) ($evento['IdDoServicoNoEstabelecimento'] ?? 0) <= 0) {
-            return ResultadoEventoTrinks::ignorado('Evento sem cliente ou serviço.', (int) $empresa->id);
+            return null;
         }
 
         $idEmpresa = (int) $empresa->id;
@@ -152,11 +238,6 @@ class AplicarEventoAgendamentoTrinksUseCase
 
         $vinculo->garantirBarbeiroServico($idEmpresa, $barbeiro?->id, (int) $servico->id);
 
-        $agendamento = AgendamentoModel::withTrashed()
-            ->where('id_empresa', $idEmpresa)
-            ->where('trinks_agendamento_id', $trinksId)
-            ->first();
-
         $dados = [
             'data' => $data,
             'hora' => $hora,
@@ -174,29 +255,7 @@ class AplicarEventoAgendamentoTrinksUseCase
             $dados['id_assistente'] = $assistente->id;
         }
 
-        if ($agendamento === null) {
-            AgendamentoModel::query()->create($dados + [
-                'id_empresa' => $idEmpresa,
-                'id_assistente' => $assistente?->id,
-                'status' => 'a',
-            ]);
-
-            return ResultadoEventoTrinks::processado("Agendamento {$trinksId} criado.", $idEmpresa);
-        }
-
-        if ($agendamento->trashed() && $dados['status_agenda'] !== AgendamentoModel::STATUS_CANCELADO) {
-            $agendamento->restore();
-        }
-
-        $agendamento->update($dados);
-
-        if ($dados['status_agenda'] === AgendamentoModel::STATUS_CANCELADO && ! $agendamento->trashed()) {
-            $agendamento->delete();
-
-            return ResultadoEventoTrinks::processado("Agendamento {$trinksId} atualizado como cancelado.", $idEmpresa);
-        }
-
-        return ResultadoEventoTrinks::processado("Agendamento {$trinksId} atualizado.", $idEmpresa);
+        return $dados;
     }
 
     /**

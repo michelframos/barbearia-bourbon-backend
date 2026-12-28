@@ -327,6 +327,166 @@ class IntegracaoTrinksTest extends TestCase
         ]);
     }
 
+    public function test_webhook_de_inclusao_repetida_nao_altera_agendamento(): void
+    {
+        $this->prepararWebhook();
+
+        $this->enviarEvento('msg-inc-1', $this->eventoAgendamento(11, 72001));
+
+        $repetido = $this->eventoAgendamento(11, 72001);
+        $repetido['Observacao'] = 'Outra observação';
+        $repetido['PrecoDoServicoNoAgendamento'] = '50,00';
+        $this->enviarEvento('msg-inc-2', $repetido);
+
+        $this->assertSame(1, AgendamentoModel::withTrashed()->where('trinks_agendamento_id', 72001)->count());
+        $this->assertDatabaseHas('agendamentos', [
+            'trinks_agendamento_id' => 72001,
+            'observacoes' => 'Teste',
+        ]);
+        $this->assertDatabaseHas('servicos', [
+            'trinks_servico_id' => 5233,
+            'preco' => 100,
+        ]);
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-inc-2',
+            'status' => TrinksWebhookLog::STATUS_IGNORADO,
+            'motivo' => 'Agendamento 72001 já existe localmente para inclusão.',
+        ]);
+
+        $this->enviarEvento('msg-exc-1', $this->eventoAgendamento(13, 72001, 'Cancelado'));
+        $this->enviarEvento('msg-inc-3', $this->eventoAgendamento(11, 72001));
+
+        $this->assertSoftDeleted('agendamentos', ['trinks_agendamento_id' => 72001]);
+    }
+
+    public function test_webhook_de_alteracao_atualiza_agendamento_existente(): void
+    {
+        $this->prepararWebhook();
+
+        $this->enviarEvento('msg-inc-alt', $this->eventoAgendamento(11, 72002, 'Pendente'));
+
+        $alteracao = $this->eventoAgendamento(12, 72002, 'Confirmado');
+        $alteracao['DataHoraInicioDoAgendamento'] = '2026-12-02 10:30:00';
+        $alteracao['Observacao'] = 'Remarcado';
+        $this->enviarEvento('msg-alt', $alteracao);
+
+        $agendamento = AgendamentoModel::query()->where('trinks_agendamento_id', 72002)->sole();
+
+        $this->assertSame('2026-12-02', $agendamento->data->format('Y-m-d'));
+        $this->assertSame('10:30', substr((string) $agendamento->hora, 0, 5));
+        $this->assertSame('Remarcado', $agendamento->observacoes);
+        $this->assertSame(AgendamentoModel::STATUS_CONFIRMADO, $agendamento->status_agenda);
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-alt',
+            'status' => TrinksWebhookLog::STATUS_PROCESSADO,
+            'motivo' => 'Agendamento 72002 atualizado.',
+        ]);
+    }
+
+    public function test_webhook_de_alteracao_cria_agendamento_inexistente(): void
+    {
+        $this->prepararWebhook();
+
+        $this->enviarEvento('msg-alt-novo', $this->eventoAgendamento(12, 72003));
+
+        $this->assertDatabaseHas('agendamentos', [
+            'trinks_agendamento_id' => 72003,
+            'id_empresa' => EmpresaContext::id(),
+        ]);
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-alt-novo',
+            'status' => TrinksWebhookLog::STATUS_PROCESSADO,
+            'motivo' => 'Agendamento 72003 criado a partir de alteração (não existia localmente).',
+        ]);
+    }
+
+    public function test_webhook_ignora_combinacao_invalida_de_tipo_e_action(): void
+    {
+        $this->prepararWebhook();
+
+        $divergente = $this->eventoAgendamento(12, 72004);
+        $divergente['Action'] = 1;
+        $this->enviarEvento('msg-divergente', $divergente);
+
+        $semAction = $this->eventoAgendamento(11, 72004);
+        unset($semAction['Action']);
+        $this->enviarEvento('msg-sem-action', $semAction);
+
+        $this->assertDatabaseMissing('agendamentos', ['trinks_agendamento_id' => 72004]);
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-divergente',
+            'status' => TrinksWebhookLog::STATUS_IGNORADO,
+            'motivo' => 'Combinação não tratada: TipoDeEvento 12, Action 1.',
+        ]);
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => 'msg-sem-action',
+            'status' => TrinksWebhookLog::STATUS_IGNORADO,
+            'motivo' => 'Combinação não tratada: TipoDeEvento 11, Action ausente.',
+        ]);
+    }
+
+    public function test_webhook_ignora_fechamento_de_conta(): void
+    {
+        $this->prepararWebhook();
+        $antes = AgendamentoModel::withTrashed()->count();
+
+        $evento = [
+            'IdDoEstabelecimento' => 1253,
+            'IdDoCliente' => 0,
+            'IdDoClienteNoEstabelecimento' => 0,
+            'IdPessoaDoProfissional' => 0,
+            'IdDoProfissional' => 0,
+            'IdDoProfissionalNoEstabelecimento' => 0,
+            'IdDaTransacao' => 303557241,
+            'IdsDosProfissionaisEnvolvidos' => [],
+            'ValorDaCompra' => '10,80',
+            'FormasPagamento' => [['FormaPagamento' => 'Descontar do Profissional', 'Valor' => 10.8]],
+            'DataDoFechamento' => '2026-12-28 18:02:25',
+            'IdDoProfissionalNoEstabelecimentoQueFechouConta' => 618594,
+            'NomeDoProfissionalQueFechouConta' => 'Profissional Exemplo',
+            'NomeDoCliente' => 'Cliente Exemplo',
+            'TelefoneDoCliente' => [],
+            'EnderecoDoCliente' => ['Logradouro' => '', 'Cidade' => '', 'UF' => ''],
+            'Action' => 1,
+            'TipoDeEvento' => 1,
+            'TotalProdutos' => 10.8,
+            'TotalRecebido' => 10.8,
+            'FoiVendaParaProfissional' => true,
+            'ClienteIdentificado' => true,
+            'Itens' => [[
+                'Id' => 5772606,
+                'Nome' => 'Produto Exemplo',
+                'Quantidade' => 10,
+                'ValorUnitario' => 0.18,
+                'Total' => 1.8,
+                'TipoItem' => 2,
+                'IdDoAgendamento' => 0,
+            ]],
+        ];
+
+        $envelope = [
+            'Type' => 'Notification',
+            'MessageId' => 'd3e04c75-4d30-5db7-be03-2fd99d94b1b3',
+            'TopicArn' => 'arn:aws:sns:us-east-1:123456789012:webhook-estabelecimento-1253',
+            'Message' => json_encode($evento, JSON_THROW_ON_ERROR),
+            'Timestamp' => '2026-12-28T21:02:28.462Z',
+            'SignatureVersion' => '1',
+            'Signature' => base64_encode('assinatura'),
+            'SigningCertURL' => 'https://sns.us-east-1.amazonaws.com/SimpleNotificationService.pem',
+            'UnsubscribeURL' => 'https://sns.us-east-1.amazonaws.com/?Action=Unsubscribe',
+        ];
+
+        $this->postJson('/api/webhooks/trinks', $envelope)->assertOk();
+
+        $this->assertSame($antes, AgendamentoModel::withTrashed()->count());
+        $this->assertDatabaseHas('trinks_webhook_logs', [
+            'message_id' => $envelope['MessageId'],
+            'tipo_evento' => 1,
+            'status' => TrinksWebhookLog::STATUS_IGNORADO,
+            'motivo' => 'Combinação não tratada: TipoDeEvento 1, Action 1.',
+        ]);
+    }
+
     public function test_importar_com_clientes_nenhum_nao_cria_cliente_novo(): void
     {
         $this->ativarTrinks();
@@ -823,13 +983,36 @@ class IntegracaoTrinksTest extends TestCase
         ];
     }
 
+    private function prepararWebhook(): void
+    {
+        $this->ativarTrinks();
+        $this->ignorarAssinaturaSns();
+        Http::fake(fn () => Http::response(['page' => 1, 'totalPages' => 1, 'data' => []], 200));
+    }
+
+    /**
+     * @param  array<string, mixed>  $evento
+     */
+    private function enviarEvento(string $messageId, array $evento): void
+    {
+        $this->postJson('/api/webhooks/trinks', $this->envelopeSns(
+            $messageId,
+            'Notification',
+            json_encode($evento, JSON_THROW_ON_ERROR),
+        ))->assertOk();
+    }
+
     /**
      * @return array<string, mixed>
      */
     private function eventoAgendamento(int $tipo, int $agendamentoId, string $status = 'Confirmado'): array
     {
         return [
-            'Action' => $tipo === 13 ? 3 : 1,
+            'Action' => match ($tipo) {
+                12 => 2,
+                13 => 3,
+                default => 1,
+            },
             'TipoDeEvento' => $tipo,
             'IdDoEstabelecimento' => 1253,
             'IdDoClienteNoEstabelecimento' => 313603,
